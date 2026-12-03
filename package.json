@@ -1,6 +1,6 @@
 {
     "name": "lixnet",
-    "version": "1.7.0",
+    "version": "1.7.1",
     "author": "nitlix-hq",
     "license": "MIT",
     "repository": {
@@ -28,6 +28,7 @@
         "bench": "bun benchmarks/serializer.ts"
     },
     "type": "module",
+    "sideEffects": false,
     "devDependencies": {
         "@types/bun": "latest",
         "typescript": "^5.9.3",

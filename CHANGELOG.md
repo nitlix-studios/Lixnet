@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.7.1 (2026-12-03)
+
+### Fixed
+
+- `package.json` now sets `"sideEffects": false`, so bundlers can drop unused modules. In 1.7.0 the serializer's top-level setup kept all of `lixnetJSON` in every bundle, even when no serializer was used: client 3.44 KB → 1.32 KB gzip, server 6.95 KB → 4.89 KB.
+
 ## 1.7.0 (2026-12-03)
 
 ### Breaking

@@ -28,17 +28,17 @@ Knobs: `DURATION_MS`, `CONCURRENCY`, `ONLY=lixnet,hono` (http), `COUNTS=25,500`,
 
 ## Headline results
 
-Apple M5 Pro, Bun 1.4.3, 2026-10-21. Full tables in `results/`.
+Apple M5 Pro, Bun 1.4.4, 2026-12-03 (v1.7.0). Full tables in `results/`.
 
 | | lixnet | trpc | orpc | hono | raw |
 | --- | --- | --- | --- | --- | --- |
-| Client bundle (gzip) | **0.90 KB** | 6.07 KB | 8.09 KB | 2.04 KB | – |
-| Server bundle (gzip, zod external) | **4.06 KB** | 14.00 KB | 11.36 KB | 8.95 KB | – |
-| Round-trip `greet`, in-process | **1.50 µs** | 13.02 µs | 5.93 µs | 2.03 µs | 0.93 µs |
-| Cold start @ 500 routes | **9.9 ms** | 15 ms | 13 ms | 13 ms | 8.2 ms |
-| `tsc` @ 500 routes (TS 5.9, `routes` option) | 0.64 s | **0.61 s** | 0.64 s | 3.76 s | – |
-| HTTP `greet` req/s | **137k** | 73k | 104k | 134k | 131k |
-| HTTP `echo` req/s | **26k** | 16k | 14k | 24k | 24k |
+| Client bundle (gzip) | **1.32 KB** | 6.07 KB | 8.09 KB | 2.04 KB | – |
+| Server bundle (gzip, zod external) | **4.89 KB** | 14.00 KB | 11.36 KB | 8.95 KB | – |
+| Round-trip `greet`, in-process | **1.36 µs** | 10.92 µs | 5.10 µs | 1.81 µs | 0.84 µs |
+| Cold start @ 500 routes | **8.9 ms** | 13 ms | 12 ms | 12 ms | 7.9 ms |
+| `tsc` @ 500 routes (TS 5.9, `routes` option) | 0.89 s | **0.57 s** | 0.60 s | 2.86 s | – |
+| HTTP `greet` req/s | 125k | 85k | 106k | **125k** | 126k |
+| HTTP `echo` req/s | **25k** | 17k | 14k | 25k | 25k |
 
 Bold is the best framework per row (raw fetch is the floor, not a contender).
 
@@ -48,6 +48,8 @@ Bold is the best framework per row (raw fetch is the floor, not a contender).
 2. **Type-check: `.route(...)` chains are quadratic.** 500 chained routes cost 10.5M instantiations (30x the `routes` option) and 3.1 s. The server chain itself is cheap; the cost is in each `client.call(...)`, which grows with the number of routes. Flattening the routes or recording the chain as a union didn't help. Use the `routes` option for large servers.
 3. **Type-check: `Events` contract + `on()` slows past ~200 routes.** Few instantiations, but 2.7 s at 500 routes (TS 5.9): each `on()` call is checked against the union of every event's entry type.
 4. ~~`LixnetClient` has no `fetch` option.~~ Fixed in 1.6.0: `LixnetClient` and `LixnetStreamClient` take `fetch`.
+5. ~~**Bundle size: no `"sideEffects": false` in `package.json`.**~~ Fixed after 1.7.0: the serializer's top-level `new Map(...)`/`Object.assign(...)` kept all of `lixnetJSON` in bundles that never used it. Client 3.44 → 1.32 KB gzip, server 6.95 → 4.89 KB.
+6. **Type-check: `routes` option instantiations doubled in 1.7.0.** 336k → 655k at 500 routes (TS 5.9), 0.64 s → 0.89 s. Likely the middleware/serializer generics on the server and client types.
 
 ## Caveats
 
