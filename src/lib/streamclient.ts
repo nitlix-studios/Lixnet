@@ -9,7 +9,9 @@ import type {
 import type { InferLixnetEvents } from "./router";
 import withJsonContentType from "./util/withJsonContentType";
 import createCaller from "./util/createCaller";
-import { LixnetError, codeForStatus, errorFromBody } from "./error";
+import { LixnetError, codeForStatus, decodeResponse, errorFromBody, serializerMismatch } from "./error";
+import { received, requestBody } from "./client";
+import type { LixnetSerializer } from "./serializer";
 
 type Prettify<T> = { [K in keyof T]: T[K] } & {};
 
@@ -30,13 +32,15 @@ export default class LixnetStreamClient<
 > {
     private rpcUrl: string;
     private fetcher?: LixnetFetch;
+    private serializer?: LixnetSerializer;
 
     /** Every stream event as a typed function, like `LixnetClient.caller`. */
     public readonly caller: LixnetStreamCaller<Events>;
 
-    public constructor({ rpcUrl, fetch }: LixnetClientOptions) {
+    public constructor({ rpcUrl, fetch, serializer }: LixnetClientOptions) {
         this.rpcUrl = rpcUrl;
         this.fetcher = fetch;
+        this.serializer = serializer;
         this.caller = createCaller((event, ...args) => this.call(event as keyof Events, ...(args as any)));
     }
 
@@ -56,12 +60,20 @@ export default class LixnetStreamClient<
             ...fetchOptions,
             method: "POST",
             headers: withJsonContentType(fetchOptions.headers),
-            body: JSON.stringify({ event, input: input === undefined ? {} : input }),
+            body: requestBody(event as string, input, this.serializer),
         });
 
         if (!response.ok) {
-            const json = await response.json().catch(() => null);
-            if (json && typeof json.error === "string") throw errorFromBody(json, response.status);
+            const text = await response.text().catch(() => "");
+            let json: any = null;
+            try {
+                json = JSON.parse(text);
+            } catch {}
+            if (json && typeof json.error === "string") {
+                // Data is decoded only when the server confirmed the same serializer.
+                const confirmed = json.serializer === this.serializer?.name;
+                throw errorFromBody(json, response.status, confirmed ? received(this.serializer, text) : undefined, this.rpcUrl);
+            }
             throw new LixnetError(
                 codeForStatus(response.status),
                 `Stream request failed with status ${response.status}`,
@@ -69,11 +81,15 @@ export default class LixnetStreamClient<
             );
         }
 
-        if (!response.body) throw new Error("Stream response has no body");
+        if (!response.body) {
+            throw new LixnetError("BAD_RESPONSE", `Stream response from ${this.rpcUrl} has no body`, { status: response.status });
+        }
 
         const reader = response.body.getReader();
         const decoder = new TextDecoder();
         let buffer = "";
+        let checked = false;
+        let serializer = this.serializer;
 
         const handleLine = (line: string) => {
             const trimmed = line.trim();
@@ -86,8 +102,22 @@ export default class LixnetStreamClient<
                 return; // skip malformed line
             }
 
-            if (typeof parsed?.error === "string") throw errorFromBody(parsed);
-            if (parsed?.stream === true) onStreamChunk?.(parsed.data);
+            const isError = typeof parsed?.error === "string";
+            if (!isError && parsed?.stream !== true) return;
+
+            // Only the first frame echoes the server's serializer: check it once per stream.
+            if (!checked) {
+                checked = true;
+                if (parsed.serializer !== this.serializer?.name) {
+                    if (!isError) throw serializerMismatch(this.rpcUrl, this.serializer?.name, parsed.serializer);
+                    serializer = undefined; // keep the error, leave its data raw
+                }
+            }
+
+            // Per line: lixnetJSON skips decoding frames whose text has no tagged value.
+            const lineSerializer = received(serializer, trimmed);
+            if (isError) throw errorFromBody(parsed, undefined, lineSerializer, this.rpcUrl);
+            onStreamChunk?.(lineSerializer ? (decodeResponse(lineSerializer, parsed.data, this.rpcUrl) as any) : parsed.data);
         };
 
         try {

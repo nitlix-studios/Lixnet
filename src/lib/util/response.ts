@@ -1,3 +1,5 @@
+import type { LixnetSerializer } from "../serializer";
+
 export type CookieBaseOptions = {
     domain?: string;
     path?: string;
@@ -27,13 +29,14 @@ function assertCookie(cookieName: string, options?: CookieBaseOptions): void {
 }
 
 export class LixnetResponse {
-    public responseData: any;
+    /** Raw data as staged (not yet encoded); `undefined` until a handler returns or calls `data()`. */
+    public responseData: any = undefined;
     public responseError: string | null = null;
     /** Extra error information, only sent when the server has `exposeErrors` enabled. */
     public responseErrorDetail: string | null = null;
     /** Error code sent as `code`; derived from the status when not set. */
     public responseErrorCode: string | null = null;
-    /** JSON-serialisable data sent with the error as `data`. */
+    /** Data sent with the error as `data` (encoded with the serializer, if any, when the body is built). */
     public responseErrorData: unknown = undefined;
     public responseCode: number = 0;
     public responseHeaders: Record<string, string> = {};
@@ -44,9 +47,23 @@ export class LixnetResponse {
         options?: CookieFullOptions;
     }> = {};
 
-    public constructor({ formatter }: { formatter: (this: LixnetResponse) => Response }) {
-        this.responseData = null;
+    /** The server's serializer: the body helpers in `getDefaultFormatter.ts` encode `data` with it. */
+    public serializer?: LixnetSerializer;
+    /**
+     * Set once a stream frame has been written: only the first frame echoes the serializer's name.
+     * Flipped by `streamFrame`/`errorFrame` themselves; plain JSON bodies always echo it.
+     */
+    public serializerEchoed = false;
+
+    public constructor({
+        formatter,
+        serializer,
+    }: {
+        formatter: (this: LixnetResponse) => Response;
+        serializer?: LixnetSerializer;
+    }) {
         this.format = formatter;
+        this.serializer = serializer;
     }
 
     public data(data: any): void {

@@ -225,6 +225,8 @@ Keeping server code out of the client:
     - Add a new key to your `Events` type.
     - Register it via `server.on({ event: "...", schema?, handler })`.
     - Call it with `client.call("...", input)`.
+- **Protect routes / share request logic**: write a `lixnetMiddleware(...)`, put it in the server's `use` option (all routes), `.use(...)` (later routes) or a route's `use`, and read what it adds from `ctx` in the handler. Don't repeat auth/session code in each handler.
+- **Send Dates/Maps/BigInts**: set `serializer: lixnetJSON` on the server and every client (stream clients and both peers too), and give every route a schema.
 - **Validate inputs**: always provide `schema` for anything exposed publicly. The schema's output type is checked against the event's input type, so a schema that drifts from `Events` is a compile error.
 - **Set headers/cookies/status**: use `response.header(...)`, `response.cookie(...)`, `response.code(...)`.
 - **Read request headers/cookies**: use `request.headers().get(...)` and `request.cookies().get(...)`.
@@ -242,7 +244,13 @@ From the package entrypoint:
     - `LixnetPeer`, `LixnetPeerEvents`
     - `LixnetStreamServer`, `LixnetStreamClient`
     - `LixnetResponse`
+- **Functions / values**
+    - `lixnetMiddleware` (identity helper that types a standalone middleware)
+    - `lixnetJSON` (built-in `LixnetSerializer`)
 - **Types**
+    - `LixnetMiddleware`, `LixnetMiddlewareOptions`, `LixnetMiddlewareResult`, `LixnetMiddlewareContext`, `LixnetNext`, `LixnetRouteUses`
+    - `LixnetSerializer`
+    - `LixnetServerInjections<Ctx>` (`request`, `response`, `ctx`)
     - `LixnetError` (class), `LIXNET_ERROR_STATUS`, `LixnetErrorCode`, `LixnetIssue`
     - `StandardSchemaV1`
     - `InferLixnetEvents`, `LixnetRoute`, `LixnetRoutes`, `LixnetRoutesOption` (inferred contract)
@@ -277,25 +285,27 @@ Internally, the server calls the user’s handler with:
 - plus injections:
     - `request: LixnetRequest` (a proxied Request)
     - `response: LixnetResponse` (the mutable accumulator)
+    - `ctx`: what the route's middleware added (`{}` without middleware)
+    - `stream` (stream servers only)
 
 This is encoded in `src/lib/server.ts` as:
 
-- `FunctionInput<Events[TName]> & { request: LixnetRequest, response: LixnetResponse }`
+- `FunctionInput<Events[TName]> & LixnetServerInjections<Ctx>` (`{ request, response, ctx }`)
 
-If you ever change injection names/types, it’s a breaking change.
+The injections win over input fields with the same name, so `ctx`, `request`, `response` (and `stream` on stream routes) are reserved input keys: a schema output or `Events` input using one is a compile error. If you ever change injection names/types, it’s a breaking change.
 
 ### Handler examples (common patterns)
 
 #### Returning data vs “void”
 
-If your handler returns `undefined`/`null`, Lixnet will not set `.data(...)` automatically. If you want an explicit `data`, return it.
+A handler that returns `undefined`/`null` keeps whatever it staged with `response.data(...)`. If nothing was staged, the body is `{ "data": null }` without a serializer; with one, the client gets the exact value back (`undefined` stays `undefined`).
 
 ```ts
 server.on({
     event: "noOp",
     handler: async ({ response }) => {
-        response.code(204);
-        // return undefined; // no {data} payload
+        response.code(202);
+        // return undefined; // client gets null (or undefined with a serializer)
     },
 });
 ```
@@ -358,17 +368,18 @@ server.on({
 3. Parses JSON body and validates it’s an object shaped like:
     - `event` (required)
     - `input` (required; can be any JSON)
-4. Looks up the registered event handler by `event` name.
-5. If a schema was provided at registration time, validates `input` through its Standard Schema interface (`schema["~standard"].validate(...)`, awaited, so async refinements work). Zod 4, valibot, arktype and Effect Schema all qualify.
-6. Wraps the `Request` into a `LixnetRequest` proxy via `wrapLixnetRequest(...)`, which serves `json()`, `text()`, `arrayBuffer()`, `bytes()`, `blob()`, `formData()`, `body`, `bodyUsed` and `clone()` from the already-read body:
+    - `serializer` (must name the server's serializer, or be absent/`null` when it has none)
+4. Looks up the registered event handler by `event` name, then decodes `input` with the server's `serializer`, if any.
+5. Wraps the `Request` into a `LixnetRequest` proxy via `wrapLixnetRequest(...)`, which serves `json()`, `text()`, `arrayBuffer()`, `bytes()`, `blob()`, `formData()`, `body`, `bodyUsed` and `clone()` from the already-read body:
     - `request.cookies()` gives a Next.js-like cookie API backed by the request snapshot plus staged response mutations.
     - `request.headers()` gives a Next.js-like headers API backed by the request snapshot plus staged response mutations.
-7. Calls the handler with:
+6. Runs the route's middleware, if any, with the decoded but **unvalidated** input.
+7. If a schema was provided at registration time, validates `input` through its Standard Schema interface (`schema["~standard"].validate(...)`; async refinements work). Zod 4, valibot, arktype and Effect Schema all qualify. This is the last step before the handler.
+8. Calls the handler with:
     - validated input fields spread into the handler input object
-    - `request` (the wrapped request)
-    - `response` (the same `LixnetResponse` used to build the final Response)
-8. If the handler returns a non-`null`/non-`undefined` value, it is set as `data`.
-9. Returns `response.format()` which produces a real `Response`.
+    - `request` (the wrapped request), `response` (the same `LixnetResponse` used to build the final Response) and `ctx`
+9. A non-`null`/non-`undefined` return value becomes `data`; otherwise data staged with `response.data(...)` is kept (see "Returning data vs void").
+10. Returns `response.format()` which produces a real `Response`. If the data can't be encoded, the answer is `500 INTERNAL "Could not serialize the response"`. `handle()` always resolves to a `Response`.
 
 ### HTTP wire format (must stay stable)
 
@@ -377,6 +388,10 @@ Inbound:
 ```json
 { "event": "string", "input": {} }
 ```
+
+With a `serializer` on the client, the body also carries `"serializer": "<name>"` and `input` (like `data` in responses) is in that serializer's format. Without one, the body is exactly the shape above.
+
+With a `serializer` on the server, every success and error body below also ends with `"serializer": "<name>"` (the echo clients check). Without one, no `serializer` key is sent.
 
 Outbound:
 
@@ -404,8 +419,28 @@ Formatting is intentionally pluggable:
     - Applies staged header sets and deletes.
     - Converts staged cookie operations into one or more `Set-Cookie` headers.
     - Serializes response as:
-        - `{ error: string }` with status `responseCode || 500` when `.error(...)` was called.
-        - `{ data: any }` with status `responseCode || 200` otherwise.
+        - `{ error, code, data?, detail? }` with status `responseCode || 500` when `.error(...)` was called.
+        - `{ data }` with status `responseCode || 200` otherwise.
+    - Encodes `data` (and error `data`) with the server's `serializer` and adds the `serializer` echo.
+- A custom `formatter` sees raw values: `this.responseData` (`undefined` when nothing was staged) and `this.responseErrorData` are not encoded. Build bodies with the exported `lixnetDataBody(this)` / `lixnetErrorBody(this)` (they apply the serializer and add the `serializer` echo; hand-built bodies without the echo make clients with a serializer throw `BAD_RESPONSE`), and headers with `lixnetResponseHeaders(this, defaultHeaders, contentType)` (defaults + staged headers + cookies).
+
+  ```ts
+  import { LixnetServer, LixnetResponse, lixnetDataBody, lixnetErrorBody, lixnetResponseHeaders } from "lixnet";
+
+  const defaultHeaders = { "x-powered-by": "lixnet" };
+
+  new LixnetServer({
+      defaultHeaders,
+      formatter(this: LixnetResponse) {
+          const headers = lixnetResponseHeaders(this, defaultHeaders, "application/json");
+          headers.set("x-formatted", "yes");
+          if (this.responseError) {
+              return Response.json(lixnetErrorBody(this), { status: this.responseCode || 500, headers });
+          }
+          return Response.json(lixnetDataBody(this), { status: this.responseCode || 200, headers });
+      },
+  });
+  ``` If a formatter throws, the server answers a bare `500 { "error": "Could not serialize the response", "code": "INTERNAL" }`.
 
 Cookie values are written with `encodeURIComponent` (and decoded again by `request.cookies()`), so any string is safe to store. Cookie names must be RFC 6265 tokens and `path`/`domain` must not contain `;`, CR or LF; `response.cookie(...)` / `response.deleteCookie(...)` throw immediately otherwise, so the failure surfaces as a handler error instead of breaking response formatting.
 
@@ -446,7 +481,12 @@ Built-in errors (both servers, same messages as before plus a `code`):
 | `"Event not found"` (unknown `event`) | `NOT_FOUND` | 404 |
 | `"Invalid input"` (schema failure) | `INVALID_INPUT` | 400 |
 | `"Origin not allowed"` (with `cors`) | `FORBIDDEN` | 403 |
-| `"Handler error"` (handler threw a non-`LixnetError`) | `INTERNAL` | 500 |
+| `"Invalid input encoding"` (`serializer` couldn't decode `input`) | `BAD_REQUEST` | 400 |
+| `"This server uses the …"` / `"This server has no serializer, …"` | `BAD_REQUEST` | 400 |
+| `"Handler error"` (handler or middleware threw a non-`LixnetError`) | `INTERNAL` | 500 |
+| `"Could not serialize the response"` (output JSON/the serializer can't encode, e.g. circular) | `INTERNAL` | 500 |
+
+Error `data` that can't be encoded is dropped and the error kept.
 
 `INVALID_INPUT` always includes the validation issues, so forms can show errors per field:
 
@@ -500,11 +540,118 @@ export default {
 
 `LixnetServer` accepts `defaultHeaders` which are included in every formatted response (unless deleted later by the handler).
 
+## Middleware
+
+Optional. Middleware runs before a handler and can reject the call, add typed fields to the handler's `ctx`, set headers or cookies, or answer without running the handler. It works on `LixnetServer` and `LixnetStreamServer`.
+
+```ts
+import { LixnetError, LixnetServer, lixnetMiddleware, type LixnetMiddlewareOptions } from "lixnet";
+
+const auth = lixnetMiddleware(async ({ request, next }) => {
+    const user = await getUser(request.cookies().get("session")?.value);
+    if (!user) throw new LixnetError("UNAUTHORIZED", "Sign in first");
+    return next({ user }); // merged into ctx for everything after this
+});
+
+// Reads what `auth` added, so it annotates the ctx it needs.
+const admin = lixnetMiddleware(async ({ ctx, next }: LixnetMiddlewareOptions<{ user: User }>) => {
+    if (!ctx.user.isAdmin) throw new LixnetError("FORBIDDEN", "Admins only");
+    return next();
+});
+
+const timing = lixnetMiddleware(async ({ event, response, next }) => {
+    const start = Date.now();
+    try {
+        return await next(); // the rest of the chain: later middleware, validation, handler
+    } finally {
+        response.header("Server-Timing", `${event};dur=${Date.now() - start}`);
+    }
+});
+
+export const server = new LixnetServer({ use: [timing] }) // every route
+    .route("health", { handler: () => "ok" })
+    .use(auth) // routes added after this line
+    .route("me", { handler: ({ ctx }) => ctx.user }) // ctx.user is typed
+    .route("ban", {
+        schema: z.object({ id: z.string() }),
+        use: [admin], // this route only, after the server's
+        handler: ({ id }) => banUser(id),
+    });
+```
+
+- **Where it applies:** the `use` constructor option covers every route. `.use(...)` covers only routes registered after it, so `health` above stays public. A route's own `use` (in `.route`, `on` or a `routes` entry) runs after the server's.
+- **Order:** constructor `use` → `.use(...)` calls → the route's `use` → schema validation → handler. Middleware gets `{ request, response, event, input, ctx, next }`.
+- **Middleware runs before validation.** `input` is deserialized but **not validated**: treat it as untrusted (transforms and coercions haven't run yet). An unauthenticated caller gets your `401`, not validation issues that reveal the input shape. A schema failure makes `next()` reject with an `INVALID_INPUT` `LixnetError`, so logging or error-mapping middleware can catch it.
+- **Contract:** return `next()`'s result, throw (a `LixnetError` keeps its code and status), or return `{ output }` to answer without validation or the handler (for example from a cache). Call `next()` at most once and only while the middleware is running: after it returned or threw, `next()` rejects and the handler never runs. Calling `next()` twice or returning anything else answers `500 "Handler error"`. A `next()` you forget to await can't crash the process, but its error is lost, so always `return next()` or `return await next()`.
+- **Typing:** keep the `.use(...)` result by chaining or reassigning it, because it returns a server whose `ctx` type includes what was added. With an `Events` contract, write `new LixnetServer<Events>().use(auth)` and the `on(...)` handlers see `ctx.user`.
+- **Compile-time ctx checks:** what each middleware reads from `ctx` is checked everywhere (`use` option, `.use(...)`, a route's `use`, `routes` entries, `on`), in order. `use: [auth, admin]` and `.use(auth, admin)` compile; `[admin, auth]`, or `admin` with no `auth` before it, is an error on `admin`. Two limits: inline middleware (`use: [async ({ ctx, next }) => ...]`) gets `ctx: any` and isn't checked, so define it with `lixnetMiddleware` and `LixnetMiddlewareOptions<Ctx>`; and a list kept in a plain array variable is checked against the server's ctx only (write it inline or `as const` to get the in-order check).
+- **Streams:** on `LixnetStreamServer`, middleware wraps the whole stream; see [HTTP streaming](#http-streaming-lixnetstreamserver--lixnetstreamclient).
+- **Limitation:** in the `routes` option, a schema-less handler's parameter stays `any`. Add a schema, annotate the parameter (`LixnetServerInjections<{ user: User }>`), or use `.route(...)`.
+
+Handlers always receive `ctx` (`{}` without middleware), next to `request` and `response`. Those names (and `stream` on stream routes) are **reserved**: a schema output or `Events` input with a `ctx`, `request`, `response` (or `stream`) key is a compile error, `Lixnet: input key "ctx" is reserved`. Rename the field, or `.transform()` it away (only the schema's output counts).
+
+## Serialization
+
+Optional. By default inputs and outputs are plain JSON, so a `Date` arrives as a string and `Map`, `Set` and `BigInt` don't survive. Give both sides a `serializer` to keep them:
+
+```ts
+import { LixnetClient, LixnetServer, lixnetJSON } from "lixnet";
+
+const server = new LixnetServer({ serializer: lixnetJSON }).route("shift", {
+    schema: z.object({ when: z.date() }), // the schema sees a real Date
+    handler: ({ when }) => ({ next: new Date(when.getTime() + 86_400_000), tags: new Set(["a"]) }),
+});
+
+const client = new LixnetClient<typeof server>({ rpcUrl: "/rpc", serializer: lixnetJSON });
+const { next, tags } = await client.caller.shift({ when: new Date() }); // Date, Set
+```
+
+- **`lixnetJSON`** keeps `Date` (also invalid dates), `Map`, `Set`, `BigInt`, `undefined`, `NaN`/`±Infinity`/`-0`, `RegExp`, `URL`, `Error` (`name` and `message` only, never the stack; arrives as an `Error` with that `name`), `ArrayBuffer`, `DataView` and every typed array (`Uint8Array`, `Int32Array`, `Float64Array`, `BigInt64Array`, ...; a `Buffer` arrives as a `Uint8Array`). Plain JSON passes through unchanged.
+- **What it doesn't keep:** holes in sparse arrays arrive as `null` (like JSON), an object referenced twice arrives as two copies (circular values throw), class instances are sent the way `JSON.stringify` sends them (`toJSON(key)` included), and extremely deep values (around 10k levels) can overflow the stack.
+- **Decoding is strict:** a malformed tagged value is a `400 BAD_REQUEST "Invalid input encoding"` on the server and a `BAD_RESPONSE` `LixnetError` on the client.
+- **Don't mutate what `lixnetJSON.serialize` returns:** for speed it returns its input itself when it's plain JSON, and shares untouched parts otherwise. `lixnetJSON.deserialize` never mutates its input.
+- **Any library works.** A serializer is `{ name, serialize, deserialize }`. For superjson: `{ name: "superjson", serialize: (v) => superjson.serialize(v), deserialize: (v) => superjson.deserialize(v as any) }`. Custom serializers always get `deserialize` called (the "skip decoding" shortcut below is `lixnetJSON`-only).
+- **What it covers:** the input, the output (`response.data(...)` too), error `data` (`response.error(..., { data })` too), stream chunks (`LixnetStreamServer`/`LixnetStreamClient`) and WebSocket calls (`new LixnetPeer({ serializer })`, which both peers need).
+- **Always give routes a schema when a serializer is on.** A schema-less route accepts whatever the caller encodes, so its handler can receive a `Map`, `RegExp` or `BigInt` where it expects a string.
+
+### Mismatches fail loudly
+
+The client sends its serializer's `name` in the request body, and a server with a serializer echoes `"serializer": "<name>"` in every JSON body and the first stream frame. Both sides check:
+
+- A server with a serializer rejects requests naming another one, or none, with `400 BAD_REQUEST` (`This server uses the "lixnet-json" serializer; give the client the same \`serializer\``). A server without one rejects requests that name one. `"serializer": null` counts as none.
+- A client with a serializer throws a `BAD_RESPONSE` `LixnetError` when a success body or the first stream frame doesn't echo the same name (`Server at <url> did not confirm the "lixnet-json" serializer — is it an older Lixnet or configured without \`serializer\`?`), or when data can't be decoded. Error responses are still thrown as themselves; their `data` is only decoded when the echo matched.
+
+| client ↓ / server → | ≤ 1.6.0 | no serializer | serializer |
+| --- | --- | --- | --- |
+| ≤ 1.6.0 | ok | ok (same bytes) | `400 BAD_REQUEST` |
+| no serializer | ok | ok | `400 BAD_REQUEST` |
+| serializer | `BAD_RESPONSE` (the call still ran) | `400 BAD_REQUEST` | ok (same `name`; else `400`) |
+
+Turn a serializer on in the server and its clients together. Plain clients (curl, other languages) can't call a server that has a serializer. `LixnetPeer` has **no** negotiation: a peer with another (or no) serializer gets tagged objects without an error, so configure both peers the same.
+
+**Performance:** a plain 4.3 KB payload costs about 18% more with `lixnetJSON` than without a serializer on an in-process round trip (12.5 vs 10.5 µs on bun). Plain JSON is detected without allocating and sent as-is, and decoding is skipped when the body has no `"$t"` key. Payloads full of `Date`s or `Map`s cost more. Reproduce with `cd benchmarks && bun serializer.ts`.
+
+### Middleware internals
+
+- `LixnetServerBase.register` stores each entry with `middleware: [...serverMiddleware, ...entry.use]`, a snapshot taken at registration. That is why `.use(...)` only affects later routes.
+- `LixnetServerBase.invoke` calls `callHandler` directly when the chain is empty (the fast path: validate, then call the handler; a sync schema adds no extra tick). Otherwise it calls `runMiddleware` (`src/lib/middleware.ts`) with `callHandler` as the chain's last step, so validation runs after every middleware and an `INVALID_INPUT` error rejects through their `next()`. The handler gets `{ ...validatedInput, request, response, ctx }` (plus `stream` on stream servers).
+- `runMiddleware` builds `ctx` by merging each `next(add)` and tracks each middleware's `next()` (idle → called → returned). Misuse rejects with `Error("Lixnet middleware called next() more than once …")`, `"… after the middleware returned"` or `"Lixnet middleware must return the result of next() or { output }"`, which the server answers as `500 "Handler error"`. Every promise `next()` returns has a no-op `.catch`, so an un-awaited one is never an unhandled rejection.
+- `LixnetStreamServer.register` wraps each handler (`streamed`) so its output is sent inside the chain's last step; that's how `next()` spans the whole stream.
+- Types: `TUse` (server middleware tuple) and `TUses` (the `routes` option's per-route `use`) are class generics. `LixnetMiddlewareContext<TUse>` intersects what each middleware adds, read from the phantom `"~ctx"` on `LixnetMiddlewareResult`. `LixnetCheckMiddleware`/`LixnetUseCheck` (in `middleware.ts`) do the in-order ctx check; `LixnetReservedInputCheck` (in `types.ts`) the reserved keys.
+
+### Serialization internals
+
+- `serializer.name` travels in the request body: `{ event, input, serializer }`. `parse()` compares it with the server's serializer before looking up the event (`null` counts as absent), then calls `deserialize(input)` (`400 "Invalid input encoding"` on failure). Validation happens later, in `invoke`.
+- Every body and frame is built in `src/lib/util/getDefaultFormatter.ts` (`dataBody`, `errorBody`, `dataJSON`, `errorJSON`, `streamFrame`, `errorFrame`), the only place the serializer is applied and the echo added. `LixnetResponse` carries `serializer` and `serializerEchoed` (flipped after the first stream frame). Handlers, middleware and `stageFailure` stage raw values. `dataBody`, `errorBody` and `buildResponseHeaders` are exported as `lixnetDataBody`, `lixnetErrorBody` and `lixnetResponseHeaders` (type `LixnetErrorBody`) for custom formatters.
+- On the client, `src/lib/error.ts` has `decodeResponse` (any decode failure → `BAD_RESPONSE`), `serializerMismatch` and `errorFromBody`. Both clients read the body as text, then `JSON.parse`.
+- `lixnetJSON.deserialize["~received"](text)` is an internal fast path: it decodes fresh `JSON.parse` output in place, or not at all when the text has no `"$t"` key. It hangs off lixnetJSON's own `deserialize`, so `{ ...lixnetJSON, deserialize: custom }` doesn't inherit it and custom serializers always get `deserialize` called.
+- `LixnetPeer` has no negotiation: it encodes the call `data` and the callback `data`, and decodes them on receipt.
+
 ## HTTP Client: mental model
 
 `LixnetClient` is a minimal fetch wrapper:
 
-- Constructed with `{ rpcUrl, fetch? }`. `fetch` is any `(url, init) => Promise<Response>` (default: the global `fetch`, looked up per call and called unbound so native fetches don't throw "Illegal invocation"). Use `fetch: (url, init) => server.handle(new Request(url, init))` for in-process tests/SSR.
+- Constructed with `{ rpcUrl, fetch?, serializer? }`. `serializer` must match the server's (see "Serialization"). `fetch` is any `(url, init) => Promise<Response>` (default: the global `fetch`, looked up per call and called unbound so native fetches don't throw "Illegal invocation"). Use `fetch: (url, init) => server.handle(new Request(url, init))` for in-process tests/SSR.
 - `call(event, input, options?)` sends:
     - method `POST`
     - JSON body `{ event, input }`
@@ -512,12 +659,13 @@ export default {
     - accepts user-provided `RequestInit` `options` (credentials, mode, signal, ...); `headers` are merged with the default `Content-Type`, and `method`/`body` are always set by Lixnet
 - `client.caller` is a Proxy with one typed function per event (`caller.greet(input, options)` is `call("greet", input, options)`). Functions are cached per name, destructuring works, and `then`/symbols read as `undefined` so it isn't treated as a thenable. `LixnetStreamClient.caller` does the same with stream options.
 - Expects JSON response shaped like:
-    - `{ error: string }` OR `{ data: any }`
-- Throws `Error(json.error)` when `error` exists, otherwise returns `data`.
+    - `{ error: string }` OR `{ data: any }` (read as text, then `JSON.parse`)
+- Throws a `LixnetError` (with `code`, `status`, `data`) when `error` exists, otherwise returns `data` (deserialized with the client's `serializer`, if any).
+- With a `serializer`, throws `BAD_RESPONSE` when the body doesn't echo the same `serializer` name or `data` can't be decoded (see "Mismatches fail loudly"). Error bodies are thrown as themselves; their `data` is decoded only when the echo matched.
 
 Notes:
 
-- There is no built-in retry, timeout, or streaming.
+- There is no built-in retry or timeout (pass `signal` in `options`, or wrap `fetch`). Streaming is `LixnetStreamClient`.
 - If you add additional fields to the server response, keep `{ error }` / `{ data }` stable.
 
 ### Client examples
@@ -536,14 +684,14 @@ const nodeClient = new LixnetClient<Events>({
 
 #### Error handling
 
-`client.call(...)` throws `Error(json.error)` when the server responds with `{ error }`.
+`client.call(...)` throws a `LixnetError` when the server responds with `{ error }`.
 
 ```ts
 try {
     await client.call("greet", { name: "" });
 } catch (e) {
-    // e is Error("Invalid input") (when schema fails)
-    console.error(e);
+    // LixnetError "Invalid input", code INVALID_INPUT, data.issues (when the schema fails)
+    if (LixnetError.is(e) && e.code === "INVALID_INPUT") console.error(e.data);
 }
 ```
 
@@ -553,8 +701,8 @@ try {
 
 `LixnetResponse` is a mutable accumulator used during request handling:
 
-- `.data(...)` sets the payload.
-- `.error(...)` sets an error string (and toggles formatted shape to `{ error }`).
+- `.data(...)` sets the payload (raw; encoded with the server's serializer when the body is built).
+- `.error(...)` sets an error string (and toggles formatted shape to `{ error }`); `.error(msg, { code, data })` sets the code and `data` (also encoded).
 - `.code(...)` sets the status code used by the formatter.
 - `.header(...)`, `.deleteHeader(...)`, `.headers(...)` stage header operations.
 - `.cookie(...)`, `.deleteCookie(...)` stage cookie operations.
@@ -593,15 +741,18 @@ streamServer.on({
 await streamClient.call("generate", { prompt: "hi" }, { onStreamChunk: (t) => print(t) });
 ```
 
-- The response (status, headers, cookies) is sent on the first `stream.emit(...)`, or when the handler returns. Header/cookie changes after the first emit are ignored.
-- A handler that throws before emitting gets a normal JSON error response (500), same as `LixnetServer`.
-- A handler that throws after emitting ends the stream with an `{ "error": "Handler error" }` frame (plus `detail` with `exposeErrors`).
-- `stream.signal` aborts when the client disconnects; `emit` is a no-op from then on.
-- `LixnetStreamClient.call(...)` resolves when the stream ends and throws on non-2xx responses or error frames.
+- The response (status, headers, cookies) is sent with the first chunk, or when the handler (and middleware) finish. Set them before the first chunk: later changes are ignored, and with `debugLog` one warning per request is logged (`response.header() after the first chunk has no effect: headers are already sent (event "generate")`).
+- **Output rule** (a handler's return value, or a middleware's `{ output }`): an async iterable or a generator (sync or async) is streamed, one chunk per value; `undefined` sends nothing; anything else (arrays, objects, strings) is sent as **one** chunk. A generator's `return` value isn't sent. `stream.emit(...)` chunks are sent as emitted; if an emit-style handler also returns a value, that value is one more chunk.
+- **Middleware wraps the whole stream:** `next()` resolves after the last chunk, with `output` = the generator's `return` value (or the returned value itself), and rejects if the handler or generator throws, even mid-stream. So try/catch, logging and timing middleware see the full stream. A middleware that catches and returns `{ output }` after chunks were sent appends it as more chunks.
+- An error before the first chunk (a middleware's `401`, `INVALID_INPUT`, a handler throw) gets a normal JSON error response with its status, same as `LixnetServer`.
+- An error after the first chunk ends the stream with an error frame (`{ "error": "Handler error", "code": "INTERNAL" }`, plus `detail` with `exposeErrors`). A chunk that can't be encoded does the same (`"Could not serialize the response"`).
+- When the client disconnects, `stream.signal` aborts, `emit` becomes a no-op, a generator is closed at its next `yield` (its `finally` runs) and `next()` resolves at once with `output: undefined`. An emit-style handler keeps running unless it watches `stream.signal`.
+- Handlers are called as plain functions (no `this`).
+- `LixnetStreamClient.call(...)` resolves when the stream ends and throws on non-2xx responses or error frames. With a `serializer`, it throws `BAD_RESPONSE` if the first frame doesn't echo the same name or a chunk can't be decoded.
 
 Inferred stream routes work like `LixnetServer`'s (`routes` option or `.route(...)`, client typed with `typeof streamServer`). The client's chunk type comes from:
 
-- a generator handler: whatever it yields (`async function* ({ prompt }) { yield token }`). Each yielded value is emitted; iteration stops if the client disconnects. Sync generators work too; other returned values (e.g. arrays) are not streamed.
+- a generator handler: whatever it yields (`async function* ({ prompt }) { yield token }`). Each yielded value is emitted; iteration stops if the client disconnects. Sync generators work too; other returned values (e.g. arrays) are sent as one chunk.
 - `stream.emit(...)`: the annotated `stream: LXNStreamEmitter<T>` parameter, else `unknown`.
 
 ```ts
@@ -616,9 +767,12 @@ const streamServer = new LixnetStreamServer().route("generate", {
 Frames:
 
 ```json
+{ "stream": true, "data": {}, "serializer": "lixnet-json" }
 { "stream": true, "data": {} }
-{ "error": "string", "detail": "string?" }
+{ "error": "string", "code": "INTERNAL", "data": {}, "detail": "string" }
 ```
+
+Only the first frame (data or error) carries `serializer`, and only when the server has one. On error frames, `data` and `detail` are optional, as in HTTP error bodies.
 
 ## WebSocket peer: mental model
 
@@ -822,9 +976,12 @@ Security/cleanup notes:
 ## Where to look first
 
 - `src/lib/server.ts`: HTTP RPC, `.route(...)`, request/response injection.
-- `src/lib/serverbase.ts`: shared parsing, Standard Schema validation, CORS, error staging.
+- `src/lib/streamserver.ts`: NDJSON streaming, the stream output rule, middleware around the whole stream.
+- `src/lib/serverbase.ts`: shared parsing, serializer negotiation, Standard Schema validation, middleware invocation, CORS, error staging.
+- `src/lib/middleware.ts`: middleware types, `lixnetMiddleware`, `runMiddleware`.
+- `src/lib/serializer.ts`: `LixnetSerializer` and `lixnetJSON`.
 - `src/lib/util/request.ts`: request wrappers (cookies/headers), and the `wrapLixnetRequest` proxy.
 - `src/lib/util/response.ts`: response accumulator.
-- `src/lib/util/getDefaultFormatter.ts`: default serialization, headers/cookies.
+- `src/lib/util/getDefaultFormatter.ts`: every wire body and stream frame (serializer applied and echoed here), headers/cookies.
 - `src/lib/client.ts`: HTTP client.
 - `src/lib/peer.ts`: WebSocket peer + chunking protocol.

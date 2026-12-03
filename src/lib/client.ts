@@ -6,10 +6,19 @@ import type {
     LixnetClientOptions,
     LixnetFetch,
 } from "./types";
+import type { LixnetReceivedHint, LixnetSerializer } from "./serializer";
 import type { InferLixnetEvents } from "./router";
 import withJsonContentType from "./util/withJsonContentType";
 import createCaller from "./util/createCaller";
-import { LixnetError, codeForStatus, errorFromBody } from "./error";
+import { LixnetError, codeForStatus, decodeResponse, errorFromBody, serializerMismatch } from "./error";
+
+/** The `{ event, input, serializer? }` request body, shared with `LixnetStreamClient`. */
+export function requestBody(event: string, input: unknown, serializer?: LixnetSerializer): string {
+    // An omitted input is sent as `{}` so the server's schema sees an object.
+    const value = input === undefined ? {} : input;
+    if (!serializer) return JSON.stringify({ event, input: value });
+    return JSON.stringify({ event, input: serializer.serialize(value), serializer: serializer.name });
+}
 
 type ExtractRPCResponse<T> = T extends (...args: any) => infer R
     ? Awaited<R>
@@ -29,6 +38,7 @@ export default class LixnetClient<
 > {
     private rpcUrl: string;
     private fetcher?: LixnetFetch;
+    private serializer?: LixnetSerializer;
 
     /**
      * Every event as a typed function: `await client.caller.greet({ name: "World" })`.
@@ -37,9 +47,10 @@ export default class LixnetClient<
      */
     public readonly caller: LixnetCaller<Events>;
 
-    public constructor({ rpcUrl, fetch }: LixnetClientOptions) {
+    public constructor({ rpcUrl, fetch, serializer }: LixnetClientOptions) {
         this.rpcUrl = rpcUrl;
         this.fetcher = fetch;
+        this.serializer = serializer;
         this.caller = createCaller((event, ...args) => this.call(event as keyof Events, ...(args as any)));
     }
 
@@ -53,10 +64,15 @@ export default class LixnetClient<
             ...options,
             method: "POST",
             headers: withJsonContentType(options.headers),
-            body: JSON.stringify({ event, input: input === undefined ? {} : input }),
+            body: requestBody(event as string, input, this.serializer),
         });
 
-        const json = await response.json().catch(() => null);
+        // As text first: lixnetJSON can skip decoding when the text has no tagged value.
+        const text = await response.text().catch(() => "");
+        let json: any = null;
+        try {
+            json = JSON.parse(text);
+        } catch {}
 
         // Not a Lixnet response, e.g. a proxy's HTML error page.
         if (json === null || typeof json !== "object") {
@@ -67,10 +83,26 @@ export default class LixnetClient<
             );
         }
 
+        // A server with a serializer echoes its name; anything else means the two disagree on encoding.
+        const serializer = this.serializer;
+        const confirmed = json.serializer === serializer?.name;
+
         if (typeof json.error === "string") {
-            throw errorFromBody(json, response.status);
+            // Without a confirmed serializer the error is still worth throwing, but its data stays raw.
+            throw errorFromBody(json, response.status, confirmed ? received(serializer, text) : undefined, this.rpcUrl);
         }
 
-        return json.data;
+        if (!confirmed) throw serializerMismatch(this.rpcUrl, serializer?.name, json.serializer, response.status);
+        if (!serializer) return json.data;
+        return decodeResponse(received(serializer, text), json.data, this.rpcUrl, response.status) as ExtractRPCResponse<Events[K]>;
     }
+}
+
+/**
+ * The serializer to decode a value parsed from `text` with. lixnetJSON offers a faster one for
+ * fresh `JSON.parse` output (decodes in place, or not at all when `text` has no tagged value);
+ * any other serializer is used as-is. Shared with `LixnetStreamClient`.
+ */
+export function received<S extends LixnetSerializer | undefined>(serializer: S, text: string): S {
+    return ((serializer?.deserialize as LixnetReceivedHint | undefined)?.["~received"]?.(text) ?? serializer) as S;
 }

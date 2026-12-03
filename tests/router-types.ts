@@ -25,8 +25,8 @@ async function check() {
 }
 check;
 
-// @ts-expect-error handler annotates name as number, schema says string
 new LixnetServer().route("x", {
     schema: z.object({ name: z.string() }),
+    // @ts-expect-error handler annotates name as number, schema says string
     handler: ({ name }: { name: number }) => name,
 });

@@ -1,4 +1,5 @@
 import type { StandardSchemaV1 } from "./standardschema";
+import type { LixnetSerializer } from "./serializer";
 
 /** Built-in error codes and their default HTTP statuses. Any other string is also a valid code. */
 export const LIXNET_ERROR_STATUS = {
@@ -42,17 +43,62 @@ export function codeForStatus(status: number): LixnetErrorCode {
     return status >= 500 ? "INTERNAL" : "BAD_REQUEST";
 }
 
-/** Rebuilds the error a server sent (`{ error, code?, data?, detail? }`) on the client. */
+/**
+ * Decodes `value` with the serializer; any failure becomes a `BAD_RESPONSE` `LixnetError` whose
+ * `cause` is the decode error. Shared by both clients and `errorFromBody`.
+ */
+export function decodeResponse(
+    serializer: LixnetSerializer,
+    value: unknown,
+    /** The server's URL, for the message. */
+    from: string,
+    status?: number,
+    what = "the response"
+): unknown {
+    try {
+        return serializer.deserialize(value);
+    } catch (cause) {
+        throw new LixnetError("BAD_RESPONSE", `Could not deserialize ${what} from ${from}`, { status, cause });
+    }
+}
+
+/**
+ * The `BAD_RESPONSE` thrown when a response's `serializer` echo isn't the client's serializer name
+ * (`expected`, `undefined` for a client without one).
+ */
+export function serializerMismatch(from: string, expected: string | undefined, got: unknown, status?: number): LixnetError {
+    const message =
+        got === undefined
+            ? `Server at ${from} did not confirm the "${expected}" serializer — is it an older Lixnet or configured without \`serializer\`?`
+            : expected === undefined
+              ? `Server at ${from} uses the ${JSON.stringify(got)} serializer; give the client the same \`serializer\``
+              : `Server at ${from} uses the ${JSON.stringify(got)} serializer, but the client uses "${expected}"`;
+    return new LixnetError("BAD_RESPONSE", message, { status });
+}
+
+/**
+ * Rebuilds the error a server sent (`{ error, code?, data?, detail? }`) on the client. Returns a
+ * `BAD_RESPONSE` error instead if `data` can't be decoded.
+ */
 export function errorFromBody(
     body: { error: string; code?: string; data?: unknown; detail?: string },
     /** Omitted for stream error frames (sent after a 200): derived from the code instead. */
-    status?: number
+    status?: number,
+    /** Decodes `data`; pass it only when the server confirmed the same serializer, else `data` stays raw. */
+    serializer?: LixnetSerializer,
+    /** The server's URL, for messages. */
+    from = "the server"
 ): LixnetError {
-    return new LixnetError(body.code ?? codeForStatus(status ?? 500), body.error, {
-        status,
-        data: body.data,
-        cause: body.detail,
-    });
+    const code = body.code ?? codeForStatus(status ?? 500);
+    let data = body.data;
+    if (serializer && data !== undefined) {
+        try {
+            data = decodeResponse(serializer, data, from, status, `the data of the "${code}" error (${body.error})`);
+        } catch (error) {
+            return error as LixnetError;
+        }
+    }
+    return new LixnetError(code, body.error, { status, data, cause: body.detail });
 }
 
 /**

@@ -4,6 +4,7 @@ import type { LXNCallArgs } from "./types";
 import type LixnetPeerEvents from "./peerevents";
 import type { LixnetPeerEventEntry } from "./peerevents";
 import { LixnetError, errorFromBody, toIssues } from "./error";
+import type { LixnetSerializer } from "./serializer";
 
 export type PeerEventInput<T> = T extends (input: infer TInput) => any
     ? TInput
@@ -52,14 +53,32 @@ export default class LixnetPeer<
         this.transmissionChunksLimit = limit;
     }
 
-    public constructor({ events }: { events?: LixnetPeerEvents<any, any, any> } = {}) {
+    private serializer?: LixnetSerializer;
+
+    /**
+     * `serializer` (e.g. `lixnetJSON`) encodes call inputs and callback results, for types JSON
+     * can't carry. Both peers must use the same one.
+     */
+    public constructor({
+        events,
+        serializer,
+    }: { events?: LixnetPeerEvents<any, any, any>; serializer?: LixnetSerializer } = {}) {
         if (events) Object.assign(this.eventHandlers, events.entries);
+        this.serializer = serializer;
+    }
+
+    private encode(value: unknown): unknown {
+        return this.serializer ? this.serializer.serialize(value) : value;
+    }
+
+    private decode(value: unknown): unknown {
+        return this.serializer ? this.serializer.deserialize(value) : value;
     }
 
     public call: Caller<InferLixnetEvents<ThisToThereEvents>> = async (event, ...args) => {
         const [input, { callback = null, onError } = {}] = args as [unknown, LixnetPeerCallOptions<any>?];
         // Like LixnetClient, an omitted input is sent as `{}` so the other side's schema sees an object.
-        const data = input === undefined ? {} : input;
+        const data = this.encode(input === undefined ? {} : input);
         if (!this.socket) throw new Error("LIXNET - Socket not set");
 
         let rf: string | null = null;
@@ -376,7 +395,16 @@ export default class LixnetPeer<
                 if (data.error && typeof data.error === "object") {
                     callback.onError?.(errorFromBody(data.error));
                 } else {
-                    callback.callback(data.data);
+                    let result: unknown;
+                    try {
+                        result = this.decode(data.data);
+                    } catch (cause) {
+                        callback.onError?.(
+                            new LixnetError("BAD_RESPONSE", "Could not deserialize the callback data", { cause })
+                        );
+                        return;
+                    }
+                    callback.callback(result);
                 }
             }
 
@@ -407,6 +435,17 @@ export default class LixnetPeer<
         if (!Object.hasOwn(this.eventHandlers, eventName)) return;
         const { handler, schema } = this.eventHandlers[eventName]!;
 
+        try {
+            data = this.decode(data);
+        } catch {
+            if (rf) {
+                socket.send(
+                    JSON.stringify({ rb: rf, error: { error: "Invalid input encoding", code: "BAD_REQUEST" } })
+                );
+            }
+            return;
+        }
+
         if (schema) {
             const result = await schema["~standard"].validate(data);
             if (result.issues) {
@@ -436,7 +475,7 @@ export default class LixnetPeer<
             socket.send(
                 JSON.stringify({
                     rb: rf,
-                    data: result,
+                    data: this.encode(result),
                 })
             );
         }

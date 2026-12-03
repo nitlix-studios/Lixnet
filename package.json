@@ -1,6 +1,6 @@
 {
     "name": "lixnet",
-    "version": "1.6.0",
+    "version": "1.7.0",
     "author": "nitlix-hq",
     "license": "MIT",
     "repository": {
@@ -21,6 +21,12 @@
     "files": [
         "dist"
     ],
+    "scripts": {
+        "build": "tsc",
+        "typecheck": "tsc --noEmit && tsc --noEmit --strict --skipLibCheck --module esnext --moduleResolution bundler --target esnext --verbatimModuleSyntax tests/*.ts tests/peer/*.ts tests/router/*.ts",
+        "test": "bun tests/run-all.ts",
+        "bench": "bun benchmarks/serializer.ts"
+    },
     "type": "module",
     "devDependencies": {
         "@types/bun": "latest",

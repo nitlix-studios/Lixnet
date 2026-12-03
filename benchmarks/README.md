@@ -20,6 +20,7 @@ bun run bench types      # one suite (matches a step name in run-all.ts)
 | Cold start | `runtime/startup.ts` | Fresh process → import → register N routes → first response (serverless/Workers). |
 | In-process runtime | `runtime/server.ts` | Framework overhead per call: server only, and full client round-trip, no sockets. |
 | HTTP throughput | `runtime/http.ts` | req/s and p50/p99 over real sockets (`Bun.serve`, 64 connections). |
+| Serializer | `serializer.ts` | `lixnetJSON` encode/decode cost and in-process round trips vs no serializer (plain, Date-heavy and Map/Set/BigInt payloads). Runs against `src/`; `LIXNET_SRC=<dir>` points it at another copy for before/after. Prints a table. |
 
 Scenarios: `ping` (no input), `greet` (small zod input), `echo` (100-item zod payload), and `greet` on a router with 500 extra routes.
 

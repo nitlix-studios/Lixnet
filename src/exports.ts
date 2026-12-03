@@ -8,6 +8,13 @@ import LixnetStreamServer from "./lib/streamserver";
 import LixnetStreamClient from "./lib/streamclient";
 import { LixnetResponse } from "./lib/util/response";
 import { LixnetError, LIXNET_ERROR_STATUS } from "./lib/error";
+import { lixnetMiddleware } from "./lib/middleware";
+import { lixnetJSON } from "./lib/serializer";
+import {
+    dataBody as lixnetDataBody,
+    errorBody as lixnetErrorBody,
+    buildResponseHeaders as lixnetResponseHeaders,
+} from "./lib/util/getDefaultFormatter";
 
 export {
     LixnetServer,
@@ -19,7 +26,21 @@ export {
     LixnetResponse,
     LixnetError,
     LIXNET_ERROR_STATUS,
+    lixnetMiddleware,
+    lixnetJSON,
+    lixnetDataBody,
+    lixnetErrorBody,
+    lixnetResponseHeaders,
 };
+export type {
+    LixnetMiddleware,
+    LixnetMiddlewareOptions,
+    LixnetMiddlewareResult,
+    LixnetMiddlewareContext,
+    LixnetNext,
+} from "./lib/middleware";
+export type { LixnetSerializer } from "./lib/serializer";
+export type { ErrorBody as LixnetErrorBody } from "./lib/util/getDefaultFormatter";
 export type { LixnetErrorCode, LixnetIssue } from "./lib/error";
 export type {
     LixnetRoute,
@@ -28,6 +49,7 @@ export type {
     LixnetRoutesFromDefinitions,
     LixnetRouteDefinitionInput,
     LixnetRoutesOption,
+    LixnetRouteUses,
     InferLixnetEvents,
 } from "./lib/router";
 export type {

@@ -13,6 +13,7 @@ const steps: [string, string[], string][] = [
     ["cold start", ["bun", "runtime/startup.ts"], root],
     ["in-process runtime", ["bun", "runtime/server.ts"], root],
     ["http throughput", ["bun", "runtime/http.ts"], root],
+    ["serializer", ["bun", "serializer.ts"], root],
 ];
 
 const only = process.argv[2];
